@@ -28,6 +28,10 @@ LOG_MODULE_REGISTER(gt911, CONFIG_INPUT_LOG_LEVEL);
 /* REG_TD_STATUS: Pressed. */
 #define GT911_TOUCH_STATUS_MSK (1 << 7U)
 
+/* REG_TD_STATUS: Touch key. */
+#define GT911_TOUCH_KEY_STATUS_MSK (1 << 4U)
+#define GT911_MAX_TOUCH_KEYS       8U
+
 /* The GT911's config */
 #define GT911_REG_CONFIG                  BSWAP_16(0x8047U)
 #define GT911_REG_CONFIG_VERSION          GT911_REG_CONFIG
@@ -55,6 +59,8 @@ struct gt911_config {
 	struct gpio_dt_spec int_gpio;
 	/* Alternate fallback I2C address */
 	uint8_t alt_addr;
+	const uint16_t *touch_key_codes;
+	uint8_t touch_key_count;
 };
 
 /** GT911 data. */
@@ -75,6 +81,7 @@ struct gt911_data {
 #ifdef CONFIG_PM
 	struct pm_notifier pm_notifier_handle;
 #endif
+	uint8_t prev_touch_key_state;
 };
 
 INPUT_TOUCH_STRUCT_CHECK(struct gt911_config);
@@ -114,8 +121,50 @@ static int gt911_i2c_write_read(const struct device *dev, const void *write_buf,
 			      num_read);
 }
 
+static int gt911_clear_status(const struct device *dev)
+{
+	uint8_t clear_buffer[3] = {(uint8_t)GT911_REG_STATUS, (uint8_t)(GT911_REG_STATUS >> 8), 0};
+
+	return gt911_i2c_write(dev, clear_buffer, sizeof(clear_buffer));
+}
+
+static int gt911_read_touch_key_state(const struct device *dev, uint8_t points,
+				      uint8_t *touch_key_state)
+{
+	uint16_t reg_addr = BSWAP_16(GT911_REG_POINT_0 + (GT911_POINT_OFFSET * points));
+
+	return gt911_i2c_write_read(dev, &reg_addr, sizeof(reg_addr), touch_key_state,
+				    sizeof(*touch_key_state));
+}
+
+static int gt911_report_touch_keys(const struct device *dev, uint8_t touch_key_state)
+{
+	const struct gt911_config *config = dev->config;
+	struct gt911_data *data = dev->data;
+	uint8_t changed = data->prev_touch_key_state ^ touch_key_state;
+	int r;
+
+	for (uint8_t i = 0; i < config->touch_key_count; i++) {
+		uint8_t mask = BIT(i);
+
+		if ((changed & mask) == 0U) {
+			continue;
+		}
+
+		r = input_report_key(dev, config->touch_key_codes[i], touch_key_state & mask, true, K_FOREVER);
+		if (r < 0) {
+			return r;
+		}
+	}
+
+	data->prev_touch_key_state = touch_key_state;
+
+	return 0;
+}
+
 static int gt911_process(const struct device *dev)
 {
+	const struct gt911_config *config = dev->config;
 	int r;
 	uint16_t reg_addr;
 	uint8_t status;
@@ -124,6 +173,7 @@ static int gt911_process(const struct device *dev)
 	uint16_t row;
 	uint16_t col;
 	uint8_t points;
+	uint8_t touch_key_state = 0U;
 	static uint8_t prev_points;
 	struct gt911_point_reg point_reg[CONFIG_INPUT_GT911_MAX_TOUCH_POINTS];
 	static struct gt911_point_reg prev_point_reg[CONFIG_INPUT_GT911_MAX_TOUCH_POINTS];
@@ -135,8 +185,8 @@ static int gt911_process(const struct device *dev)
 		return r;
 	}
 
-	if (!(status & GT911_TOUCH_STATUS_MSK)) {
-		/* Status bit not set, ignore this event */
+	if (!(status & (GT911_TOUCH_STATUS_MSK | GT911_TOUCH_KEY_STATUS_MSK))) {
+		/* Status bits not set, ignore this event */
 		return 0;
 	}
 
@@ -147,14 +197,6 @@ static int gt911_process(const struct device *dev)
 	 */
 	points = status & GT911_TOUCH_POINTS_MSK;
 
-	/* need to clear the status */
-	uint8_t clear_buffer[3] = {(uint8_t)GT911_REG_STATUS, (uint8_t)(GT911_REG_STATUS >> 8), 0};
-
-	r = gt911_i2c_write(dev, clear_buffer, sizeof(clear_buffer));
-	if (r < 0) {
-		return r;
-	}
-
 	/* current points array */
 	for (i = 0; i < points; i++) {
 		reg_addr = GT911_REG_POINT_ADDR(i);
@@ -164,6 +206,23 @@ static int gt911_process(const struct device *dev)
 		if (r < 0) {
 			return r;
 		}
+	}
+
+	if ((status & GT911_TOUCH_KEY_STATUS_MSK) && config->touch_key_count > 0U) {
+		r = gt911_read_touch_key_state(dev, points, &touch_key_state);
+		if (r < 0) {
+			return r;
+		}
+	}
+
+	r = gt911_clear_status(dev);
+	if (r < 0) {
+		return r;
+	}
+
+	r = gt911_report_touch_keys(dev, touch_key_state);
+	if (r < 0) {
+		return r;
 	}
 
 	/* touch events */
@@ -465,13 +524,22 @@ static void gt911_##n##_pm_state_exit(enum pm_state state)                      
 #define GT911_PM_NOTIFIER(n)
 #endif /* CONFIG_PM */
 
+#define GT911_TOUCH_KEY_CODES(index)                                                                  \
+	COND_CODE_1(DT_INST_NODE_HAS_PROP(index, touch_key_codes),                                    \
+		    (DT_INST_PROP(index, touch_key_codes)), ({0}))
+
 #define GT911_INIT(index)                                                                          \
+	BUILD_ASSERT(DT_INST_PROP_LEN_OR(index, touch_key_codes, 0) <= GT911_MAX_TOUCH_KEYS,       \
+		     "GT911 touch-key-codes supports at most 8 entries");                         \
+	static const uint16_t gt911_touch_key_codes_##index[] = GT911_TOUCH_KEY_CODES(index);      \
 	static const struct gt911_config gt911_config_##index = {                                  \
 		.common = INPUT_TOUCH_DT_INST_COMMON_CONFIG_INIT(index),		           \
 		.bus = I2C_DT_SPEC_INST_GET(index),                                                \
 		.rst_gpio = GPIO_DT_SPEC_INST_GET_OR(index, reset_gpios, {0}),                     \
 		.int_gpio = GPIO_DT_SPEC_INST_GET(index, irq_gpios),                               \
 		.alt_addr = DT_INST_PROP_OR(index, alt_addr, 0),                                   \
+		.touch_key_codes = gt911_touch_key_codes_##index,                                  \
+		.touch_key_count = DT_INST_PROP_LEN_OR(index, touch_key_codes, 0),                 \
 	};                                                                                         \
 	GT911_PM_NOTIFIER_FUNCS(index)                                                             \
 	static struct gt911_data gt911_data_##index = {                                            \
