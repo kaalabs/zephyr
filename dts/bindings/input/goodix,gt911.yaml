@@ -18,3 +18,12 @@ properties:
       Alternate I2C address for this device. When provided, the driver will
       use probing mode to determine the I2C address rather than setting the
       INT pin low to force a specific address
+  touch-key-codes:
+    type: array
+    description: |
+      Array of input event key codes (INPUT_KEY_* or INPUT_BTN_*)
+      emitted for GT911 touch-key bits. Entry 0 maps to touch-key bit 0,
+      entry 1 maps to touch-key bit 1, and so on. If omitted, touch-key
+      status is cleared but no key events are emitted. At most 8 entries
+      may be configured because the controller reports touch-key state in
+      one byte.
